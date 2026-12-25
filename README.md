@@ -81,3 +81,16 @@ For each target `lang_id` (`zh_cn`, `zh_tw`, `en`, `de`, `es`, `ja`, `ko`), the 
 - **Add or update a language-specific variant**: Place the file under `variants/<group>/<lang>.<ext>` and add/update the corresponding entry in `manifest.json` under `files[].overrides` (use `null` to explicitly omit/remove a file for a language).
 - **Add a shared or grouped asset**: Place it under `profiles/<profile_name>/<dest_path>`. If creating a new profile, register it under `manifest.json` `profiles` with `["*"]` or a list of language IDs.
 - **Deprecate a previously distributed file**: Move/remove its source from `profiles/` or `variants/`, and add its relative destination path under `manifest.json` `cleanup` so it is removed from Live repositories on the next publish.
+
+## Upstream `KorabliUnbound` Change Monitoring
+
+Because game `.unbound` files can change on every patch, this repository monitors [`OpenKorabli/KorabliUnbound`](https://github.com/OpenKorabli/KorabliUnbound) and automatically opens a GitHub Issue whenever a watched upstream file changes:
+
+- **`upstream_watch.json`**: Maps each `.unbound` mod file under `profiles/` to its upstream path (matching both `res/gui/unbound2/` and legacy `unbound2/`) and the specific `constant`/`element` symbols overridden.
+- **`scripts/check_unbound_upstream.py`**: Compares upstream commits (stdlib only), ignores pure path migrations (`unbound2/` → `res/gui/unbound2/`) and CRLF-only diffs, classifies each hit as direct symbol change (`direct`) vs. other change in the same file (`file_only`), and renders Markdown Issue content with a hidden dedup marker (`<!-- korabli-unbound-sha: <sha> -->`).
+- **`.github/workflows/check-unbound-upstream.yml`**:
+  - Triggered immediately via `repository_dispatch` (`korabli-unbound-updated`) from `KorabliUnbound`.
+  - Runs a daily fallback check (`0 3 * * *` UTC) and supports manual `workflow_dispatch` (with optional `head_sha`, `base_sha`, and `dry_run`).
+  - Automatically skips creating duplicate Issues if the commit SHA marker already exists under the `upstream-unbound` label.
+
+When adding or removing a `.unbound` file under `profiles/`, update `upstream_watch.json` in the same commit (enforced by `python -m unittest discover -s tests -v`).

@@ -1,0 +1,167 @@
+name: Check Upstream KorabliUnbound Changes
+
+on:
+  repository_dispatch:
+    types:
+      - korabli-unbound-updated
+  schedule:
+    # Daily fallback at 03:00 UTC (50 min after KorabliUnbound's 02:10 UTC sync)
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      head_sha:
+        description: "Optional upstream commit SHA (empty = latest commit touching unbound2)"
+        required: false
+        default: ""
+        type: string
+      base_sha:
+        description: "Optional upstream base SHA (empty = head~1)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Run comparison and print summary without creating an Issue"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: check-unbound-upstream
+  cancel-in-progress: false
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout LKExperienceEnhancement
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Resolve effective parameters
+        id: params
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_SHA: ${{ github.event.client_payload.sha }}
+          DISPATCH_BEFORE_SHA: ${{ github.event.client_payload.before_sha }}
+          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+          INPUT_BASE_SHA: ${{ inputs.base_sha }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          UPSTREAM_REPO="$(python -c "import json; print(json.load(open('upstream_watch.json', encoding='utf-8'))['upstream_repo'])")"
+          HEAD_SHA=""
+          BASE_SHA=""
+          DRY_RUN="false"
+
+          if [ "$EVENT_NAME" = "repository_dispatch" ]; then
+            HEAD_SHA="${DISPATCH_SHA:-}"
+            BASE_SHA="${DISPATCH_BEFORE_SHA:-}"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            HEAD_SHA="${INPUT_HEAD_SHA:-}"
+            BASE_SHA="${INPUT_BASE_SHA:-}"
+            if [ "$INPUT_DRY_RUN" = "true" ]; then
+              DRY_RUN="true"
+            fi
+          fi
+
+          {
+            echo "upstream_repo=${UPSTREAM_REPO}"
+            echo "head_sha=${HEAD_SHA}"
+            echo "base_sha=${BASE_SHA}"
+            echo "dry_run=${DRY_RUN}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout upstream KorabliUnbound
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.params.outputs.upstream_repo }}
+          path: _upstream_korabli_unbound
+          fetch-depth: 0
+
+      - name: Check watched unbound2 files
+        id: check
+        env:
+          HEAD_SHA: ${{ steps.params.outputs.head_sha }}
+          BASE_SHA: ${{ steps.params.outputs.base_sha }}
+        run: |
+          mkdir -p tmp
+          python scripts/check_unbound_upstream.py \
+            --config upstream_watch.json \
+            --repo-root . \
+            --upstream-dir _upstream_korabli_unbound \
+            --head-sha "$HEAD_SHA" \
+            --base-sha "$BASE_SHA" \
+            --report-out tmp/report.json \
+            --issue-title-out tmp/issue_title.txt \
+            --issue-body-out tmp/issue_body.md \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Write step summary
+        env:
+          AFFECTED_COUNT: ${{ steps.check.outputs.affected_count }}
+          DIRECT_COUNT: ${{ steps.check.outputs.direct_count }}
+          HEAD_SHA: ${{ steps.check.outputs.head_sha }}
+          BASE_SHA: ${{ steps.check.outputs.base_sha }}
+          COMMIT_SUBJECT: ${{ steps.check.outputs.commit_subject }}
+          DRY_RUN: ${{ steps.params.outputs.dry_run }}
+        run: |
+          {
+            echo "### Upstream KorabliUnbound Check"
+            echo ""
+            echo "- **Head**: \`${HEAD_SHA}\` — ${COMMIT_SUBJECT}"
+            echo "- **Base**: \`${BASE_SHA:-none}\`"
+            echo "- **Affected files**: \`${AFFECTED_COUNT}\` (direct symbol hits: \`${DIRECT_COUNT}\`)"
+            echo "- **Dry run**: \`${DRY_RUN}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$AFFECTED_COUNT" != "0" ] && [ -f tmp/issue_body.md ]; then
+            {
+              echo ""
+              cat tmp/issue_body.md
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Create GitHub Issue if not already reported
+        if: ${{ steps.check.outputs.affected_count != '0' && steps.params.outputs.dry_run != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ steps.check.outputs.issue_label }}
+          HEAD_SHA: ${{ steps.check.outputs.head_sha }}
+          ISSUE_TITLE: ${{ steps.check.outputs.issue_title }}
+        run: |
+          set -euo pipefail
+          gh label create "$LABEL" \
+            --color "D93F0B" \
+            --description "Upstream KorabliUnbound unbound2 file change alert" \
+            --force
+
+          gh issue list --state all --label "$LABEL" --limit 200 --json number,body,url > tmp/existing_issues.json
+
+          EXISTING_URL="$(python - <<'PY'
+          import json, os
+          marker = f"<!-- korabli-unbound-sha: {os.environ['HEAD_SHA']} -->"
+          issues = json.load(open("tmp/existing_issues.json", encoding="utf-8"))
+          for iss in issues:
+              body = iss.get("body") or ""
+              if marker in body:
+                  print(iss.get("url") or "")
+                  break
+          PY
+          )"
+
+          if [ -n "$EXISTING_URL" ]; then
+            echo "Issue already exists for ${HEAD_SHA}: ${EXISTING_URL}"
+            echo "- **Issue**: Already reported in ${EXISTING_URL}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          ISSUE_URL="$(gh issue create --title "$ISSUE_TITLE" --label "$LABEL" --body-file tmp/issue_body.md)"
+          echo "Created issue: ${ISSUE_URL}"
+          echo "- **Issue**: Created ${ISSUE_URL}" >> "$GITHUB_STEP_SUMMARY"

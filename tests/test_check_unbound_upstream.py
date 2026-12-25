@@ -1,0 +1,249 @@
+"""Unit tests for scripts/check_unbound_upstream.py and repo config integrity."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import check_unbound_upstream as chk  # noqa: E402
+
+
+def _init_temp_git_repo(root: Path) -> None:
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(root), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test Bot"], cwd=str(root), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(root), check=True, capture_output=True)
+
+
+def _commit_all(root: Path, message: str) -> str:
+    subprocess.run(["git", "add", "-A"], cwd=str(root), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", message], cwd=str(root), check=True, capture_output=True)
+    proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(root), check=True, capture_output=True, text=True)
+    return proc.stdout.strip()
+
+
+class TestCheckUnboundUpstream(unittest.TestCase):
+    def test_manifest_and_upstream_watch_integrity(self) -> None:
+        manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema_version"], 1)
+
+        watch_cfg = chk.load_watch_config(REPO_ROOT / "upstream_watch.json")
+        watched_mod_files = set()
+        for entry in watch_cfg["watches"]:
+            mod_file = entry["mod_file"]
+            self.assertTrue((REPO_ROOT / mod_file).is_file(), f"Missing mod_file: {mod_file}")
+            self.assertTrue(entry["symbols"], f"Empty symbols for {mod_file}")
+            watched_mod_files.add(mod_file)
+
+        profile_unbounds = {
+            p.relative_to(REPO_ROOT).as_posix()
+            for p in (REPO_ROOT / "profiles").rglob("*.unbound")
+        }
+        self.assertEqual(profile_unbounds, watched_mod_files)
+
+    def test_extract_symbol_block_constant_and_element(self) -> None:
+        sample = """
+# (def constant CAROUSEL_ITEM_SMALL_WIDTH 999)
+(def constant CAROUSEL_ITEM_SMALL_WIDTH\t\t256)
+(def constant CAROUSEL_ITEM_SMALL_WIDTH_WITH_OFFSET "CAROUSEL_ITEM_SMALL_WIDTH + 1")
+(def element FooBar (_x:number=1)
+  (scope
+    (var label:str = "a ) b ( # not comment") # real comment with )
+    (var icon:str = 'x)y')
+  )
+  (tf (text = "label"))
+)
+(def constant TRAILING 1)
+"""
+        const_blk = chk.extract_symbol_block(sample, "constant", "CAROUSEL_ITEM_SMALL_WIDTH")
+        self.assertIsNotNone(const_blk)
+        assert const_blk is not None
+        self.assertEqual(const_blk["start_line"], 3)
+        self.assertEqual(const_blk["text"], "(def constant CAROUSEL_ITEM_SMALL_WIDTH\t\t256)")
+
+        elem_blk = chk.extract_symbol_block(sample, "element", "FooBar")
+        self.assertIsNotNone(elem_blk)
+        assert elem_blk is not None
+        self.assertEqual(elem_blk["start_line"], 5)
+        self.assertEqual(elem_blk["end_line"], 11)
+        self.assertIn("a ) b ( # not comment", elem_blk["text"])
+        self.assertNotIn("TRAILING", elem_blk["text"])
+
+        self.assertIsNone(chk.extract_symbol_block(sample, "element", "DoesNotExist"))
+
+    def test_migration_without_content_change_no_alert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            up = Path(tmp)
+            _init_temp_git_repo(up)
+            old_file = up / "unbound2" / "pc" / "carousel" / "carousel.unbound"
+            old_file.parent.mkdir(parents=True)
+            old_file.write_bytes(b"(def constant CAROUSEL_ITEM_SMALL_WIDTH 256)\r\n")
+            base_sha = _commit_all(up, "old layout")
+
+            old_file.unlink()
+            new_file = up / "res" / "gui" / "unbound2" / "pc" / "carousel" / "carousel.unbound"
+            new_file.parent.mkdir(parents=True)
+            new_file.write_bytes(b"(def constant CAROUSEL_ITEM_SMALL_WIDTH 256)\n")
+            head_sha = _commit_all(up, "migrate to res/gui/unbound2")
+
+            cfg = {
+                "schema_version": 1,
+                "upstream_repo": "OpenKorabli/KorabliUnbound",
+                "path_prefixes": ["res/gui/unbound2/", "unbound2/"],
+                "issue_label": "upstream-unbound",
+                "watches": [
+                    {
+                        "mod_file": "profiles/common/carousel.unbound",
+                        "upstream_path": "pc/carousel/carousel.unbound",
+                        "symbols": [{"kind": "constant", "name": "CAROUSEL_ITEM_SMALL_WIDTH"}],
+                    }
+                ],
+            }
+            report = chk.build_report(cfg, up, head_sha=head_sha, base_sha=base_sha)
+            self.assertEqual(report["affected_count"], 0)
+            self.assertEqual(report["affected"], [])
+
+    def test_direct_symbol_change_and_file_only_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            up = Path(tmp)
+            _init_temp_git_repo(up)
+            carousel = up / "res" / "gui" / "unbound2" / "pc" / "carousel" / "carousel.unbound"
+            telegraph = up / "res" / "gui" / "unbound2" / "pc" / "battle" / "telegraph.unbound"
+            carousel.parent.mkdir(parents=True)
+            telegraph.parent.mkdir(parents=True)
+            carousel.write_text("(def constant CAROUSEL_ITEM_SMALL_WIDTH 256)\n", encoding="utf-8")
+            telegraph.write_text(
+                "(def element OtherElement () (style (width = 10)))\n"
+                "(def element SpeedPointer () (style (width = 20)))\n",
+                encoding="utf-8",
+            )
+            base_sha = _commit_all(up, "base")
+
+            carousel.write_text("(def constant CAROUSEL_ITEM_SMALL_WIDTH 272)\n", encoding="utf-8")
+            telegraph.write_text(
+                "(def element OtherElement () (style (width = 15)))\n"
+                "(def element SpeedPointer () (style (width = 20)))\n",
+                encoding="utf-8",
+            )
+            head_sha = _commit_all(up, "update 26.10")
+
+            cfg = {
+                "schema_version": 1,
+                "upstream_repo": "OpenKorabli/KorabliUnbound",
+                "path_prefixes": ["res/gui/unbound2/", "unbound2/"],
+                "issue_label": "upstream-unbound",
+                "watches": [
+                    {
+                        "mod_file": "carousel.unbound",
+                        "upstream_path": "pc/carousel/carousel.unbound",
+                        "symbols": [{"kind": "constant", "name": "CAROUSEL_ITEM_SMALL_WIDTH"}],
+                        "notes": "carousel",
+                    },
+                    {
+                        "mod_file": "telegraph.unbound",
+                        "upstream_path": "pc/battle/telegraph.unbound",
+                        "symbols": [{"kind": "element", "name": "SpeedPointer"}],
+                        "notes": "telegraph",
+                    },
+                ],
+            }
+            report = chk.build_report(cfg, up, head_sha=head_sha, base_sha=base_sha)
+            self.assertEqual(report["affected_count"], 2)
+            self.assertEqual(report["direct_count"], 1)
+
+            by_mod = {item["mod_file"]: item for item in report["affected"]}
+            self.assertEqual(by_mod["carousel.unbound"]["severity"], "direct")
+            self.assertEqual(by_mod["carousel.unbound"]["symbols"][0]["status"], "changed")
+            self.assertEqual(by_mod["telegraph.unbound"]["severity"], "file_only")
+            self.assertEqual(by_mod["telegraph.unbound"]["symbols"][0]["status"], "unchanged")
+
+            title, body = chk.render_issue(report)
+            self.assertIn("update 26.10", title)
+            self.assertIn(f"<!-- korabli-unbound-sha: {head_sha} -->", body)
+            self.assertIn("🔴 覆盖符号变更", body)
+            self.assertIn("🟡 同文件其他变更", body)
+            self.assertIn("-(def constant CAROUSEL_ITEM_SMALL_WIDTH 256)", body)
+            self.assertIn("+(def constant CAROUSEL_ITEM_SMALL_WIDTH 272)", body)
+
+    def test_deleted_upstream_file_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            up = Path(tmp)
+            _init_temp_git_repo(up)
+            f = up / "res" / "gui" / "unbound2" / "pc" / "carousel" / "carousel.unbound"
+            f.parent.mkdir(parents=True)
+            f.write_text("(def constant CAROUSEL_ITEM_SMALL_WIDTH 256)\n", encoding="utf-8")
+            base_sha = _commit_all(up, "base")
+
+            f.unlink()
+            head_sha = _commit_all(up, "remove carousel")
+
+            cfg = {
+                "schema_version": 1,
+                "upstream_repo": "OpenKorabli/KorabliUnbound",
+                "path_prefixes": ["res/gui/unbound2/", "unbound2/"],
+                "issue_label": "upstream-unbound",
+                "watches": [
+                    {
+                        "mod_file": "carousel.unbound",
+                        "upstream_path": "pc/carousel/carousel.unbound",
+                        "symbols": [{"kind": "constant", "name": "CAROUSEL_ITEM_SMALL_WIDTH"}],
+                    }
+                ],
+            }
+            report = chk.build_report(cfg, up, head_sha=head_sha, base_sha=base_sha)
+            self.assertEqual(report["affected_count"], 1)
+            self.assertEqual(report["affected"][0]["status"], "deleted")
+            self.assertEqual(report["affected"][0]["severity"], "direct")
+            _, body = chk.render_issue(report)
+            self.assertIn("🚨 上游文件已删除", body)
+
+    def test_body_truncation_respects_github_limit(self) -> None:
+        affected = []
+        huge_diff = "\n".join(f"+ line {i} " + ("x" * 100) for i in range(120))
+        for i in range(15):
+            affected.append(
+                {
+                    "mod_file": f"mod_{i}.unbound",
+                    "upstream_path": f"pc/mod_{i}.unbound",
+                    "base_repo_path": f"res/gui/unbound2/pc/mod_{i}.unbound",
+                    "head_repo_path": f"res/gui/unbound2/pc/mod_{i}.unbound",
+                    "notes": "huge",
+                    "status": "modified",
+                    "severity": "direct",
+                    "symbols": [
+                        {
+                            "kind": "element",
+                            "name": f"Elem{i}",
+                            "status": "changed",
+                            "diff": huge_diff,
+                        }
+                    ],
+                    "file_diff": huge_diff,
+                    "file_diff_truncated": True,
+                }
+            )
+        report = {
+            "upstream_repo": "OpenKorabli/KorabliUnbound",
+            "issue_label": "upstream-unbound",
+            "head_sha": "a" * 40,
+            "base_sha": "b" * 40,
+            "commit_subject": "huge update",
+            "commit_date": "2026-12-25T00:00:00Z",
+            "watched_count": 15,
+            "affected_count": 15,
+            "direct_count": 15,
+            "affected": affected,
+        }
+        _, body = chk.render_issue(report)
+        self.assertLessEqual(len(body), chk.MAX_BODY_LEN)
+        self.assertIn("已截断", body)
+
+
+if __name__ == "__main__":
+    unittest.main()
