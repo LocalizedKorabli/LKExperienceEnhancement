@@ -170,6 +170,30 @@ class TestCheckUnboundUpstream(unittest.TestCase):
             self.assertIn("🟡 同文件其他变更", body)
             self.assertIn("-(def constant CAROUSEL_ITEM_SMALL_WIDTH 256)", body)
             self.assertIn("+(def constant CAROUSEL_ITEM_SMALL_WIDTH 272)", body)
+            self.assertIn(
+                f"https://github.com/OpenKorabli/KorabliUnbound/blob/{base_sha}/res/gui/unbound2/pc/carousel/carousel.unbound",
+                body,
+            )
+            self.assertIn(
+                f"https://github.com/OpenKorabli/KorabliUnbound/blob/{head_sha}/res/gui/unbound2/pc/carousel/carousel.unbound",
+                body,
+            )
+            self.assertIn(
+                f"https://github.com/OpenKorabli/KorabliUnbound/blob/{base_sha}/res/gui/unbound2/pc/carousel/carousel.unbound#L1",
+                body,
+            )
+            self.assertIn(
+                f"https://github.com/OpenKorabli/KorabliUnbound/blob/{head_sha}/res/gui/unbound2/pc/carousel/carousel.unbound#L1",
+                body,
+            )
+            self.assertIn(
+                f"https://github.com/OpenKorabli/KorabliUnbound/blob/{base_sha}/res/gui/unbound2/pc/battle/telegraph.unbound",
+                body,
+            )
+            self.assertIn(
+                f"https://github.com/OpenKorabli/KorabliUnbound/blob/{head_sha}/res/gui/unbound2/pc/battle/telegraph.unbound",
+                body,
+            )
 
     def test_deleted_upstream_file_detected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -202,6 +226,47 @@ class TestCheckUnboundUpstream(unittest.TestCase):
             self.assertEqual(report["affected"][0]["severity"], "direct")
             _, body = chk.render_issue(report)
             self.assertIn("🚨 上游文件已删除", body)
+            self.assertIn(
+                f"[改动前](https://github.com/OpenKorabli/KorabliUnbound/blob/{base_sha}/res/gui/unbound2/pc/carousel/carousel.unbound)",
+                body,
+            )
+            self.assertNotIn("[改动后](", body)
+
+    def test_added_upstream_file_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            up = Path(tmp)
+            _init_temp_git_repo(up)
+            (up / "README.md").write_text("init\n", encoding="utf-8")
+            base_sha = _commit_all(up, "base")
+
+            f = up / "res" / "gui" / "unbound2" / "pc" / "carousel" / "carousel.unbound"
+            f.parent.mkdir(parents=True)
+            f.write_text("(def constant CAROUSEL_ITEM_SMALL_WIDTH 256)\n", encoding="utf-8")
+            head_sha = _commit_all(up, "add carousel")
+
+            cfg = {
+                "schema_version": 1,
+                "upstream_repo": "OpenKorabli/KorabliUnbound",
+                "path_prefixes": ["res/gui/unbound2/", "unbound2/"],
+                "issue_label": "upstream-unbound",
+                "watches": [
+                    {
+                        "mod_file": "carousel.unbound",
+                        "upstream_path": "pc/carousel/carousel.unbound",
+                        "symbols": [{"kind": "constant", "name": "CAROUSEL_ITEM_SMALL_WIDTH"}],
+                    }
+                ],
+            }
+            report = chk.build_report(cfg, up, head_sha=head_sha, base_sha=base_sha)
+            self.assertEqual(report["affected_count"], 1)
+            self.assertEqual(report["affected"][0]["status"], "added")
+            _, body = chk.render_issue(report)
+            self.assertIn("🟢 上游文件新增", body)
+            self.assertIn(
+                f"[改动后](https://github.com/OpenKorabli/KorabliUnbound/blob/{head_sha}/res/gui/unbound2/pc/carousel/carousel.unbound)",
+                body,
+            )
+            self.assertNotIn("[改动前](", body)
 
     def test_body_truncation_respects_github_limit(self) -> None:
         affected = []

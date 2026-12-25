@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 ZERO_SHA = "0" * 40
 MAX_DIFF_LINES = 120
@@ -435,6 +436,27 @@ def _affected_symbols_summary(item: Dict[str, Any]) -> str:
     return ", ".join(hit) if hit else "—"
 
 
+def _format_line_anchor(line_range: str) -> str:
+    """Format 'L8-L8' as 'L8' and keep 'L27-L163' as 'L27-L163'."""
+    raw = (line_range or "").strip()
+    if not raw:
+        return ""
+    parts = raw.split("-", 1)
+    if len(parts) == 2 and parts[0] == parts[1]:
+        return parts[0]
+    return raw
+
+
+def _github_blob_url(upstream_repo: str, sha: str, repo_path: str, line_range: str = "") -> str:
+    """Build a GitHub blob permalink pointing at a specific commit, path, and optional line range."""
+    if not sha or not repo_path:
+        return ""
+    encoded = quote(repo_path.lstrip("/"), safe="/")
+    anchor = _format_line_anchor(line_range)
+    suffix = f"#{anchor}" if anchor else ""
+    return f"https://github.com/{upstream_repo}/blob/{sha}/{encoded}{suffix}"
+
+
 def render_issue(report: Dict[str, Any]) -> Tuple[str, str]:
     """Render GitHub Issue (title, body) from a report dict."""
     upstream_repo = report["upstream_repo"]
@@ -471,10 +493,21 @@ def render_issue(report: Dict[str, Any]) -> Tuple[str, str]:
         "| 本仓库模组文件 | 上游文件 | 影响级别 | 受影响符号 | 说明 |",
         "| --- | --- | --- | --- | --- |",
     ]
+    item_links: List[Tuple[str, str]] = []
     for item in affected:
         mod_short = f"`{item['mod_file']}`"
         up_path = item["head_repo_path"] or item["base_repo_path"] or item["upstream_path"]
-        up_col = f"`{up_path}`"
+        before_url = _github_blob_url(upstream_repo, base_sha, item.get("base_repo_path", ""))
+        after_url = _github_blob_url(upstream_repo, head_sha, item.get("head_repo_path", ""))
+        item_links.append((before_url, after_url))
+
+        nav_parts: List[str] = []
+        if before_url:
+            nav_parts.append(f"[改动前]({before_url})")
+        if after_url:
+            nav_parts.append(f"[改动后]({after_url})")
+        up_col = f"`{up_path}` ({' / '.join(nav_parts)})" if nav_parts else f"`{up_path}`"
+
         lines.append(
             f"| {mod_short} | {up_col} | {_impact_badge(item)} | {_affected_symbols_summary(item)} | {item.get('notes', '')} |"
         )
@@ -491,12 +524,21 @@ def render_issue(report: Dict[str, Any]) -> Tuple[str, str]:
     current_len = len(header_body)
     was_body_truncated = False
 
-    for item in affected:
+    for item, (before_url, after_url) in zip(affected, item_links):
         section_lines: List[str] = [
             "<details>",
             f"<summary><b>{_impact_badge(item)}</b> — <code>{item['mod_file']}</code></summary>",
             "",
         ]
+        detail_nav: List[str] = []
+        if before_url:
+            detail_nav.append(f"[改动前 (`{item['base_repo_path']}`)]({before_url})")
+        if after_url:
+            detail_nav.append(f"[改动后 (`{item['head_repo_path']}`)]({after_url})")
+        if detail_nav:
+            section_lines.append(f"> 查看上游文件：{' · '.join(detail_nav)}")
+            section_lines.append("")
+
         if item["status"] == "deleted":
             section_lines.append(f"上游文件 `{item['base_repo_path']}` 在此次提交中被删除。")
         elif item["status"] == "added":
@@ -508,10 +550,24 @@ def render_issue(report: Dict[str, Any]) -> Tuple[str, str]:
             if direct_syms:
                 section_lines.append("### 覆盖符号 Diff")
                 for sym in direct_syms:
+                    sym_links: List[str] = []
+                    base_lines = sym.get("base_lines", "")
+                    head_lines = sym.get("head_lines", "")
+                    if base_lines:
+                        b_sym_url = _github_blob_url(upstream_repo, base_sha, item.get("base_repo_path", ""), base_lines)
+                        if b_sym_url:
+                            sym_links.append(f"[改动前 ({_format_line_anchor(base_lines)})]({b_sym_url})")
+                    if head_lines:
+                        h_sym_url = _github_blob_url(upstream_repo, head_sha, item.get("head_repo_path", ""), head_lines)
+                        if h_sym_url:
+                            sym_links.append(f"[改动后 ({_format_line_anchor(head_lines)})]({h_sym_url})")
+                    sym_header = f"**`{sym['kind']} {sym['name']}`** (`{sym['status']}`)"
+                    if sym_links:
+                        sym_header += f" — {' / '.join(sym_links)}"
                     section_lines.extend(
                         [
                             "",
-                            f"**`{sym['kind']} {sym['name']}`** (`{sym['status']}`)",
+                            sym_header,
                             "```diff",
                             sym["diff"],
                             "```",
