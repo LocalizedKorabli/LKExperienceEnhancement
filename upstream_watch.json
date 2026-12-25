@@ -11,44 +11,26 @@
     {
       "mod_file": "profiles/common/gui/unbound2/mods/devs/lk/unasn/carousel/carousel.unbound",
       "upstream_path": "pc/carousel/carousel.unbound",
-      "symbols": [
-        { "kind": "constant", "name": "CAROUSEL_ITEM_SMALL_WIDTH" },
-        { "kind": "constant", "name": "CAROUSEL_ITEM_DEFAULT_WIDTH" }
-      ],
       "notes": "港口卷轴卡片宽度"
     },
     {
       "mod_file": "profiles/zh_tab/gui/unbound2/mods/devs/lk/unasn/battle/battle_loading/tbp.unbound",
       "upstream_path": "pc/battle/battle_loading/team_battle_page.unbound",
-      "symbols": [
-        { "kind": "constant", "name": "COLUMN_SHIP_WIDTH" },
-        { "kind": "constant", "name": "COLUMN_SHIP_WIDTH_ONE_TEAM" },
-        { "kind": "constant", "name": "COLUMN_EMOJI_WIDTH" }
-      ],
       "notes": "战斗加载与 Tab 团队列表舰船列宽（仅 zh_cn / zh_tw）"
     },
     {
       "mod_file": "profiles/zh_kts/gui/unbound2/mods/devs/lk/kts/battle/aircarrier/ach.unbound",
       "upstream_path": "pc/battle/aircarrier/aircraft_central_hud.unbound",
-      "symbols": [
-        { "kind": "element", "name": "AircraftForsage" }
-      ],
       "notes": "航母加力与航速单位显示（仅 zh_cn / zh_tw）"
     },
     {
       "mod_file": "profiles/zh_kts/gui/unbound2/mods/devs/lk/kts/battle/payload_progressbar.unbound",
       "upstream_path": "pc/battle/payload_progressbar.unbound",
-      "symbols": [
-        { "kind": "element", "name": "PayloadProgressBar" }
-      ],
       "notes": "飞艇/护送进度条航速单位显示（仅 zh_cn / zh_tw）"
     },
     {
       "mod_file": "profiles/zh_kts/gui/unbound2/mods/devs/lk/kts/battle/telegraph.unbound",
       "upstream_path": "pc/battle/telegraph.unbound",
-      "symbols": [
-        { "kind": "element", "name": "SpeedPointer" }
-      ],
       "notes": "车钟航速指针单位显示（仅 zh_cn / zh_tw）"
     }
   ]

@@ -1,22 +1,30 @@
 #!/usr/bin/env python3
-"""Check OpenKorabli/KorabliUnbound commits for changes affecting LKExperienceEnhancement .unbound mods."""
+"""Check OpenKorabli/KorabliUnbound commits for changes affecting LKExperienceEnhancement .unbound mods.
+
+Uses `ub2parser` CST analysis to:
+1. Auto-discover overridden `(def <kind> <name>)` definitions from each local mod `.unbound` file.
+2. Ignore pure whitespace, newline, and comment-only diffs in upstream files and inside `def` blocks.
+3. Produce focused per-symbol diffs and GitHub blob line-anchor links for before/after revisions.
+"""
 
 from __future__ import annotations
 
 import argparse
 import difflib
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
+from ub2parser import TokenType, parse, tokenize
+
 ZERO_SHA = "0" * 40
 MAX_DIFF_LINES = 120
 MAX_TITLE_LEN = 200
 MAX_BODY_LEN = 58000
+_TRIVIAL_TOKEN_TYPES = {TokenType.WHITESPACE, TokenType.NEWLINE, TokenType.COMMENT}
 
 
 def normalize_newlines(text: str) -> str:
@@ -24,113 +32,79 @@ def normalize_newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _find_matching_close_paren(text: str, open_idx: int) -> Tuple[Optional[int], int]:
-    """Return (close_paren_index, lines_crossed) for the '(' at open_idx, ignoring strings and # comments."""
-    depth = 1
-    i = open_idx + 1
-    n = len(text)
-    line_delta = 0
-    in_quote: Optional[str] = None
-    in_comment = False
+def extract_semantic_tokens(text: str) -> List[Tuple[TokenType, str]]:
+    """Tokenize .unbound text and drop whitespace, newline, and comment tokens."""
+    norm = normalize_newlines(text)
+    return [(tok.type, tok.text) for tok in tokenize(norm) if tok.type not in _TRIVIAL_TOKEN_TYPES]
 
-    while i < n:
-        ch = text[i]
-        if ch == "\n":
-            line_delta += 1
-            if in_comment:
-                in_comment = False
-            i += 1
+
+def _trim_trivial_span(tok_slice: List[Any]) -> List[Any]:
+    """Strip leading and trailing whitespace/newline/comment tokens from a CST node token slice."""
+    start = 0
+    end = len(tok_slice)
+    while start < end and tok_slice[start].type in _TRIVIAL_TOKEN_TYPES:
+        start += 1
+    while end > start and tok_slice[end - 1].type in _TRIVIAL_TOKEN_TYPES:
+        end -= 1
+    return tok_slice[start:end]
+
+
+def parse_definitions(text: str) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """Parse all top-level `(def <kind> <name> ...)` blocks via ub2parser CST.
+
+    Returns a dict keyed by `(def_kind, name)` preserving document order.
+    If duplicate definitions share the same `(def_kind, name)`, concatenates their text and semantic tokens.
+    """
+    norm = normalize_newlines(text)
+    tokens = tokenize(norm)
+    doc = parse(tokens)
+
+    defs: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for node in doc.definitions:
+        if node.name is None:
             continue
-        if in_comment:
-            i += 1
+        if not (0 <= node.token_start < node.token_end <= len(tokens)):
             continue
-        if in_quote is not None:
-            if ch == "\\" and i + 1 < n:
-                if text[i + 1] == "\n":
-                    line_delta += 1
-                i += 2
-                continue
-            if ch == in_quote:
-                in_quote = None
-            i += 1
+        tok_slice = _trim_trivial_span(tokens[node.token_start : node.token_end])
+        if not tok_slice:
             continue
-        if ch == "#":
-            in_comment = True
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            in_quote = ch
-            i += 1
-            continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return i, line_delta
-        i += 1
-    return None, line_delta
+
+        start_line = tok_slice[0].line
+        last_tok = tok_slice[-1]
+        end_line = last_tok.line + last_tok.text.count("\n")
+        block_text = "".join(t.text for t in tok_slice)
+        semantic_tokens = [(t.type, t.text) for t in tok_slice if t.type not in _TRIVIAL_TOKEN_TYPES]
+
+        key = (node.def_kind, node.name.name)
+        if key not in defs:
+            defs[key] = {
+                "kind": node.def_kind,
+                "name": node.name.name,
+                "start_line": start_line,
+                "end_line": end_line,
+                "text": block_text,
+                "semantic_tokens": semantic_tokens,
+            }
+        else:
+            existing = defs[key]
+            existing["end_line"] = max(existing["end_line"], end_line)
+            existing["text"] = f"{existing['text']}\n\n{block_text}"
+            existing["semantic_tokens"] = existing["semantic_tokens"] + semantic_tokens
+    return defs
 
 
 def extract_symbol_block(text: str, kind: str, name: str) -> Optional[Dict[str, Any]]:
-    """Extract a top-level or nested `(def <kind> <name> ...)` S-expression block.
+    """Extract a `(def <kind> <name> ...)` block using ub2parser CST."""
+    return parse_definitions(text).get((kind, name))
 
-    Ignores matches inside `#` comments and single/double-quoted string literals.
-    Returns `{"start_line": int, "end_line": int, "text": str}` (1-based lines) or None.
-    """
-    norm = normalize_newlines(text)
-    header_re = re.compile(
-        rf"\(\s*def\s+{re.escape(kind)}\s+{re.escape(name)}(?=[\s()#]|$)"
-    )
 
-    n = len(norm)
-    i = 0
-    line = 1
-    in_quote: Optional[str] = None
-    in_comment = False
-
-    while i < n:
-        ch = norm[i]
-        if ch == "\n":
-            line += 1
-            if in_comment:
-                in_comment = False
-            i += 1
-            continue
-        if in_comment:
-            i += 1
-            continue
-        if in_quote is not None:
-            if ch == "\\" and i + 1 < n:
-                if norm[i + 1] == "\n":
-                    line += 1
-                i += 2
-                continue
-            if ch == in_quote:
-                in_quote = None
-            i += 1
-            continue
-        if ch == "#":
-            in_comment = True
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            in_quote = ch
-            i += 1
-            continue
-        if ch == "(":
-            m = header_re.match(norm, i)
-            if m:
-                close_idx, line_delta = _find_matching_close_paren(norm, i)
-                if close_idx is None:
-                    return None
-                return {
-                    "start_line": line,
-                    "end_line": line + line_delta,
-                    "text": norm[i : close_idx + 1],
-                }
-        i += 1
-    return None
+def extract_mod_symbols(mod_path: Path) -> List[Dict[str, str]]:
+    """Auto-discover overridden `(def <kind> <name>)` definitions from a local mod .unbound file."""
+    source = mod_path.read_text(encoding="utf-8")
+    defs = parse_definitions(source)
+    if not defs:
+        raise ValueError(f"No top-level (def ...) definitions found in {mod_path}")
+    return [{"kind": d["kind"], "name": d["name"]} for d in defs.values()]
 
 
 def _run_git(upstream_dir: Path, args: List[str], check: bool = True) -> subprocess.CompletedProcess[bytes]:
@@ -247,11 +221,13 @@ def analyze_watch_entry(
     base_text: Optional[str],
     head_repo_path: Optional[str],
     head_text: Optional[str],
+    symbols: Optional[List[Dict[str, str]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Compare a single watched upstream file between base and head revisions."""
     if base_text is None and head_text is None:
         return None
 
+    target_symbols = list(symbols) if symbols is not None else list(entry.get("symbols", []))
     norm_base = normalize_newlines(base_text) if base_text is not None else None
     norm_head = normalize_newlines(head_text) if head_text is not None else None
 
@@ -266,7 +242,7 @@ def analyze_watch_entry(
             "severity": "direct",
             "symbols": [
                 {"kind": s["kind"], "name": s["name"], "status": "removed", "diff": ""}
-                for s in entry.get("symbols", [])
+                for s in target_symbols
             ],
             "file_diff": "",
             "file_diff_truncated": False,
@@ -283,7 +259,7 @@ def analyze_watch_entry(
             "severity": "direct",
             "symbols": [
                 {"kind": s["kind"], "name": s["name"], "status": "added", "diff": ""}
-                for s in entry.get("symbols", [])
+                for s in target_symbols
             ],
             "file_diff": "",
             "file_diff_truncated": False,
@@ -295,51 +271,76 @@ def analyze_watch_entry(
 
     sym_results: List[Dict[str, Any]] = []
     has_direct = False
-    for sym in entry.get("symbols", []):
-        kind = str(sym["kind"])
-        name = str(sym["name"])
-        old_blk = extract_symbol_block(norm_base, kind, name)
-        new_blk = extract_symbol_block(norm_head, kind, name)
-        if old_blk is None and new_blk is None:
-            sym_status = "not_found"
-            sym_diff = ""
-        elif old_blk is not None and new_blk is None:
-            sym_status = "removed"
-            has_direct = True
-            sym_diff, _ = _make_unified_diff(
-                old_blk["text"], "", f"a/{name}", f"b/{name}", max_lines=MAX_DIFF_LINES
-            )
-        elif old_blk is None and new_blk is not None:
-            sym_status = "added"
-            has_direct = True
-            sym_diff, _ = _make_unified_diff(
-                "", new_blk["text"], f"a/{name}", f"b/{name}", max_lines=MAX_DIFF_LINES
-            )
-        else:
-            assert old_blk is not None and new_blk is not None
-            if old_blk["text"] == new_blk["text"]:
-                sym_status = "unchanged"
+    parse_warning = ""
+
+    try:
+        if extract_semantic_tokens(norm_base) == extract_semantic_tokens(norm_head):
+            return None
+        base_defs = parse_definitions(norm_base)
+        head_defs = parse_definitions(norm_head)
+
+        for sym in target_symbols:
+            kind = str(sym["kind"])
+            name = str(sym["name"])
+            old_blk = base_defs.get((kind, name))
+            new_blk = head_defs.get((kind, name))
+            if old_blk is None and new_blk is None:
+                sym_status = "not_found"
                 sym_diff = ""
-            else:
-                sym_status = "changed"
+            elif old_blk is not None and new_blk is None:
+                sym_status = "removed"
                 has_direct = True
                 sym_diff, _ = _make_unified_diff(
-                    old_blk["text"],
-                    new_blk["text"],
-                    f"a/{name} (L{old_blk['start_line']}-L{old_blk['end_line']})",
-                    f"b/{name} (L{new_blk['start_line']}-L{new_blk['end_line']})",
-                    max_lines=MAX_DIFF_LINES,
+                    old_blk["text"], "", f"a/{name}", f"b/{name}", max_lines=MAX_DIFF_LINES
                 )
-        sym_results.append(
-            {
-                "kind": kind,
-                "name": name,
-                "status": sym_status,
-                "diff": sym_diff,
-                "base_lines": f"L{old_blk['start_line']}-L{old_blk['end_line']}" if old_blk else "",
-                "head_lines": f"L{new_blk['start_line']}-L{new_blk['end_line']}" if new_blk else "",
-            }
+            elif old_blk is None and new_blk is not None:
+                sym_status = "added"
+                has_direct = True
+                sym_diff, _ = _make_unified_diff(
+                    "", new_blk["text"], f"a/{name}", f"b/{name}", max_lines=MAX_DIFF_LINES
+                )
+            else:
+                assert old_blk is not None and new_blk is not None
+                if old_blk["semantic_tokens"] == new_blk["semantic_tokens"]:
+                    sym_status = "unchanged"
+                    sym_diff = ""
+                else:
+                    sym_status = "changed"
+                    has_direct = True
+                    sym_diff, _ = _make_unified_diff(
+                        old_blk["text"],
+                        new_blk["text"],
+                        f"a/{name} (L{old_blk['start_line']}-L{old_blk['end_line']})",
+                        f"b/{name} (L{new_blk['start_line']}-L{new_blk['end_line']})",
+                        max_lines=MAX_DIFF_LINES,
+                    )
+            sym_results.append(
+                {
+                    "kind": kind,
+                    "name": name,
+                    "status": sym_status,
+                    "diff": sym_diff,
+                    "base_lines": f"L{old_blk['start_line']}-L{old_blk['end_line']}" if old_blk else "",
+                    "head_lines": f"L{new_blk['start_line']}-L{new_blk['end_line']}" if new_blk else "",
+                }
+            )
+    except Exception as exc:
+        parse_warning = str(exc)
+        print(
+            f"[warn] ub2parser failed for {entry['upstream_path']}; falling back to file diff: {exc}",
+            file=sys.stderr,
         )
+        sym_results = [
+            {
+                "kind": str(sym["kind"]),
+                "name": str(sym["name"]),
+                "status": "parse_error",
+                "diff": "",
+                "base_lines": "",
+                "head_lines": "",
+            }
+            for sym in target_symbols
+        ]
 
     file_diff, file_diff_truncated = _make_unified_diff(
         norm_base,
@@ -349,7 +350,7 @@ def analyze_watch_entry(
         max_lines=MAX_DIFF_LINES,
     )
 
-    return {
+    result: Dict[str, Any] = {
         "mod_file": entry["mod_file"],
         "upstream_path": entry["upstream_path"],
         "base_repo_path": base_repo_path or "",
@@ -361,6 +362,9 @@ def analyze_watch_entry(
         "file_diff": file_diff,
         "file_diff_truncated": file_diff_truncated,
     }
+    if parse_warning:
+        result["parse_warning"] = parse_warning
+    return result
 
 
 def load_watch_config(config_path: Path) -> Dict[str, Any]:
@@ -383,6 +387,7 @@ def build_report(
     upstream_dir: Path,
     head_sha: str = "",
     base_sha: str = "",
+    repo_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run upstream comparison and return a structured report dict."""
     prefixes: List[str] = [str(p) for p in config["path_prefixes"]]
@@ -391,13 +396,25 @@ def build_report(
     affected: List[Dict[str, Any]] = []
     if rev["base_sha"]:
         for entry in config["watches"]:
+            explicit_symbols = entry.get("symbols")
+            if explicit_symbols:
+                symbols = [{"kind": str(s["kind"]), "name": str(s["name"])} for s in explicit_symbols]
+            elif repo_root is not None:
+                symbols = extract_mod_symbols(repo_root / entry["mod_file"])
+            else:
+                raise ValueError(
+                    f"Watch entry '{entry['mod_file']}' omits 'symbols' and no repo_root was provided."
+                )
+
             base_path, base_text = read_upstream_file(
                 upstream_dir, rev["base_sha"], entry["upstream_path"], prefixes
             )
             head_path, head_text = read_upstream_file(
                 upstream_dir, rev["head_sha"], entry["upstream_path"], prefixes
             )
-            diff_item = analyze_watch_entry(entry, base_path, base_text, head_path, head_text)
+            diff_item = analyze_watch_entry(
+                entry, base_path, base_text, head_path, head_text, symbols=symbols
+            )
             if diff_item is not None:
                 affected.append(diff_item)
 
@@ -539,6 +556,10 @@ def render_issue(report: Dict[str, Any]) -> Tuple[str, str]:
             section_lines.append(f"> 查看上游文件：{' · '.join(detail_nav)}")
             section_lines.append("")
 
+        if item.get("parse_warning"):
+            section_lines.append(f"> ⚠️ `ub2parser` 解析失败，已回退为文件级 diff：`{item['parse_warning']}`")
+            section_lines.append("")
+
         if item["status"] == "deleted":
             section_lines.append(f"上游文件 `{item['base_repo_path']}` 在此次提交中被删除。")
         elif item["status"] == "added":
@@ -637,6 +658,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         upstream_dir=upstream_dir,
         head_sha=args.head_sha,
         base_sha=args.base_sha,
+        repo_root=repo_root,
     )
     title, body = render_issue(report) if report["affected_count"] > 0 else ("", "")
 

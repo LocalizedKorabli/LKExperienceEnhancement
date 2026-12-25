@@ -86,11 +86,12 @@ For each target `lang_id` (`zh_cn`, `zh_tw`, `en`, `de`, `es`, `ja`, `ko`), the 
 
 Because game `.unbound` files can change on every patch, this repository monitors [`OpenKorabli/KorabliUnbound`](https://github.com/OpenKorabli/KorabliUnbound) and automatically opens a GitHub Issue whenever a watched upstream file changes:
 
-- **`upstream_watch.json`**: Maps each `.unbound` mod file under `profiles/` to its upstream path (matching both `res/gui/unbound2/` and legacy `unbound2/`) and the specific `constant`/`element` symbols overridden.
-- **`scripts/check_unbound_upstream.py`**: Compares upstream commits (stdlib only), ignores pure path migrations (`unbound2/` → `res/gui/unbound2/`) and CRLF-only diffs, classifies each hit as direct symbol change (`direct`) vs. other change in the same file (`file_only`), and renders Markdown Issue content with a hidden dedup marker (`<!-- korabli-unbound-sha: <sha> -->`).
+- **`upstream_watch.json`**: Maps each `.unbound` mod file under `profiles/` to its upstream path (matching both `res/gui/unbound2/` and legacy `unbound2/`). Overridden `constant`/`element` definitions are auto-discovered from each local mod file via [`ub2parser`](https://pypi.org/project/ub2parser/).
+- **`scripts/check_unbound_upstream.py`**: Uses `ub2parser` CST analysis to compare upstream commits, ignore pure path migrations (`unbound2/` → `res/gui/unbound2/`) as well as whitespace/newline/comment-only diffs, classify each hit as direct symbol change (`direct`) vs. other change in the same file (`file_only`), link directly to before/after upstream blobs and line ranges, and include a hidden dedup marker (`<!-- korabli-unbound-sha: <sha> -->`).
 - **`.github/workflows/check-unbound-upstream.yml`**:
   - Triggered immediately via `repository_dispatch` (`korabli-unbound-updated`) from `KorabliUnbound`.
   - Runs a daily fallback check (`0 3 * * *` UTC) and supports manual `workflow_dispatch` (with optional `head_sha`, `base_sha`, and `dry_run`).
   - Automatically skips creating duplicate Issues if the commit SHA marker already exists under the `upstream-unbound` label.
+- **`.github/workflows/validate.yml`**: Runs unit tests plus `ub2parser` round-trip validation of all `.unbound` files under `profiles/` on pushes and pull requests to `main`.
 
 When adding or removing a `.unbound` file under `profiles/`, update `upstream_watch.json` in the same commit (enforced by `python -m unittest discover -s tests -v`).

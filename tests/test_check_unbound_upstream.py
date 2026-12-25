@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from ub2parser import parse, serialize, tokenize
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
@@ -35,10 +37,22 @@ class TestCheckUnboundUpstream(unittest.TestCase):
 
         watch_cfg = chk.load_watch_config(REPO_ROOT / "upstream_watch.json")
         watched_mod_files = set()
+        discovered_names = []
+
         for entry in watch_cfg["watches"]:
             mod_file = entry["mod_file"]
-            self.assertTrue((REPO_ROOT / mod_file).is_file(), f"Missing mod_file: {mod_file}")
-            self.assertTrue(entry["symbols"], f"Empty symbols for {mod_file}")
+            mod_path = REPO_ROOT / mod_file
+            self.assertTrue(mod_path.is_file(), f"Missing mod_file: {mod_file}")
+
+            # Verify ub2parser round-trip fidelity on every local mod .unbound file
+            raw = mod_path.read_text(encoding="utf-8")
+            toks = tokenize(raw)
+            doc = parse(toks)
+            self.assertEqual(serialize(doc, toks), raw, f"Round-trip failed for {mod_file}")
+
+            syms = chk.extract_mod_symbols(mod_path)
+            self.assertTrue(syms, f"No definitions discovered in {mod_file}")
+            discovered_names.extend((s["kind"], s["name"]) for s in syms)
             watched_mod_files.add(mod_file)
 
         profile_unbounds = {
@@ -46,6 +60,19 @@ class TestCheckUnboundUpstream(unittest.TestCase):
             for p in (REPO_ROOT / "profiles").rglob("*.unbound")
         }
         self.assertEqual(profile_unbounds, watched_mod_files)
+        self.assertEqual(
+            discovered_names,
+            [
+                ("constant", "CAROUSEL_ITEM_SMALL_WIDTH"),
+                ("constant", "CAROUSEL_ITEM_DEFAULT_WIDTH"),
+                ("constant", "COLUMN_SHIP_WIDTH"),
+                ("constant", "COLUMN_SHIP_WIDTH_ONE_TEAM"),
+                ("constant", "COLUMN_EMOJI_WIDTH"),
+                ("element", "AircraftForsage"),
+                ("element", "PayloadProgressBar"),
+                ("element", "SpeedPointer"),
+            ],
+        )
 
     def test_extract_symbol_block_constant_and_element(self) -> None:
         sample = """
@@ -76,6 +103,113 @@ class TestCheckUnboundUpstream(unittest.TestCase):
         self.assertNotIn("TRAILING", elem_blk["text"])
 
         self.assertIsNone(chk.extract_symbol_block(sample, "element", "DoesNotExist"))
+
+    def test_multiline_def_single_line_change_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            up = Path(tmp)
+            _init_temp_git_repo(up)
+            f = up / "res" / "gui" / "unbound2" / "pc" / "battle" / "telegraph.unbound"
+            f.parent.mkdir(parents=True)
+            f.write_text(
+                "(def element SpeedPointer ()\n"
+                "  (style\n"
+                "    (position = \"absolute\")\n"
+                "    (width = \"CRUISE_ITEM_WIDTH\")\n"
+                "    (top = 18px)\n"
+                "  )\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            base_sha = _commit_all(up, "base")
+
+            f.write_text(
+                "(def element SpeedPointer ()\n"
+                "  (style\n"
+                "    (position = \"absolute\")\n"
+                "    (width = \"CRUISE_ITEM_WIDTH\")\n"
+                "    (top = 22px)\n"
+                "  )\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            head_sha = _commit_all(up, "tweak top offset")
+
+            cfg = {
+                "schema_version": 1,
+                "upstream_repo": "OpenKorabli/KorabliUnbound",
+                "path_prefixes": ["res/gui/unbound2/", "unbound2/"],
+                "issue_label": "upstream-unbound",
+                "watches": [
+                    {
+                        "mod_file": "telegraph.unbound",
+                        "upstream_path": "pc/battle/telegraph.unbound",
+                        "symbols": [{"kind": "element", "name": "SpeedPointer"}],
+                    }
+                ],
+            }
+            report = chk.build_report(cfg, up, head_sha=head_sha, base_sha=base_sha)
+            self.assertEqual(report["affected_count"], 1)
+            self.assertEqual(report["direct_count"], 1)
+            item = report["affected"][0]
+            self.assertEqual(item["severity"], "direct")
+            self.assertEqual(item["symbols"][0]["status"], "changed")
+            self.assertIn("-(top = 18px)".replace("(", "    ("), item["symbols"][0]["diff"])
+            self.assertIn("+(top = 22px)".replace("(", "    ("), item["symbols"][0]["diff"])
+
+            _, body = chk.render_issue(report)
+            self.assertIn(
+                f"https://github.com/OpenKorabli/KorabliUnbound/blob/{base_sha}/res/gui/unbound2/pc/battle/telegraph.unbound#L1-L7",
+                body,
+            )
+            self.assertIn(
+                f"https://github.com/OpenKorabli/KorabliUnbound/blob/{head_sha}/res/gui/unbound2/pc/battle/telegraph.unbound#L1-L7",
+                body,
+            )
+
+    def test_whitespace_and_comment_only_change_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            up = Path(tmp)
+            _init_temp_git_repo(up)
+            f = up / "res" / "gui" / "unbound2" / "pc" / "battle" / "telegraph.unbound"
+            f.parent.mkdir(parents=True)
+            f.write_text(
+                "# old comment\n"
+                "(def element SpeedPointer ()\n"
+                "  (style\n"
+                "    (top = 18px)\n"
+                "  )\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            base_sha = _commit_all(up, "base")
+
+            f.write_text(
+                "# updated comment\n\n"
+                "(def element SpeedPointer ()\n"
+                "\t(style  # inline comment\n"
+                "\t\t(top = 18px)\n"
+                "\t)\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            head_sha = _commit_all(up, "reformat only")
+
+            cfg = {
+                "schema_version": 1,
+                "upstream_repo": "OpenKorabli/KorabliUnbound",
+                "path_prefixes": ["res/gui/unbound2/", "unbound2/"],
+                "issue_label": "upstream-unbound",
+                "watches": [
+                    {
+                        "mod_file": "telegraph.unbound",
+                        "upstream_path": "pc/battle/telegraph.unbound",
+                        "symbols": [{"kind": "element", "name": "SpeedPointer"}],
+                    }
+                ],
+            }
+            report = chk.build_report(cfg, up, head_sha=head_sha, base_sha=base_sha)
+            self.assertEqual(report["affected_count"], 0)
+            self.assertEqual(report["affected"], [])
 
     def test_migration_without_content_change_no_alert(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
