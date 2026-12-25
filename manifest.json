@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "profiles": {
+    "common": ["*"],
+    "zh_tab": ["zh_cn", "zh_tw"],
+    "zh_kts": ["zh_cn", "zh_tw"]
+  },
+  "files": [
+    {
+      "dest": "gui/game_loading/age_rating_icon.svg",
+      "default": "variants/age_rating/en.svg",
+      "overrides": {
+        "de": "variants/age_rating/de.svg",
+        "ja": "variants/age_rating/ja.svg",
+        "zh_cn": "variants/age_rating/zh_cn.svg",
+        "zh_tw": "variants/age_rating/zh_tw.svg"
+      }
+    },
+    {
+      "dest": "gui/crew_commander/elite_academy_onboarding/step_2.png",
+      "default": "variants/step_2/en.png",
+      "overrides": {
+        "de": "variants/step_2/de.png",
+        "zh_cn": "variants/step_2/zh_cn.png",
+        "zh_tw": "variants/step_2/zh_tw.png"
+      }
+    },
+    {
+      "dest": "gui/game_loading/game_logo.svg",
+      "default": null,
+      "overrides": {
+        "ja": "variants/game_logo/ja.svg"
+      }
+    },
+    {
+      "dest": "gui/game_loading/game_logo_static.svg",
+      "default": null,
+      "overrides": {
+        "ja": "variants/game_logo_static/ja.svg"
+      }
+    },
+    {
+      "dest": "gui/game_loading/max_qr_code.svg",
+      "default": null,
+      "overrides": {
+        "zh_cn": "variants/max_qr_code/zh_cn.svg"
+      }
+    }
+  ],
+  "cleanup": [
+    "gui/unbound2/mods/devs/lk/unasn/battle/ears.unbound",
+    "gui/unbound2/mods/devs/lk/unasn/battle_results/rscam.unbound"
+  ]
+}
